@@ -56,6 +56,67 @@
 - 以上所有规则，局域网内请求均直连。
 - 可以下载多个规则切换使用。
 
+## 自定义规则注入与自动同步流程
+
+本仓库在原作者发布的上游规则基础上，自动叠加一份自定义规则（STUN 拦截、Apple 中国区直连、APNs 直连、Binance / e充电 处理等）。该流程由 [inject_rules.py](inject_rules.py) 与 GitHub Actions 工作流 [.github/workflows/sync.yaml](.github/workflows/sync.yaml) 共同完成。
+
+### 流程变更说明
+
+- 变更前：工作流每次只下载并注入 `sr_top500_banlist.conf` 一个文件；`sr_top500_banlist_ad.conf` 由上游直接发布，未叠加自定义规则。
+- 变更后：单次执行会依次完成 2 个配置文件的「拉取 → 完整性校验 → 规则注入 → 提交」，两者使用同一套注入逻辑，各自独立校验，任一文件失败不会阻断另一文件（必需文件除外）。
+- 重复执行是幂等的：降级沿用本地副本时会先剥离已有的自定义规则块再重新注入，不会造成规则块或 MITM 域名重复膨胀。
+
+### 同步的配置文件
+
+| 文件 | 作用 | 是否必需 | 拉取失败时的处理 |
+| --- | --- | --- | --- |
+| `sr_top500_banlist.conf` | 黑名单规则（不含广告过滤） | 是 | 本次构建中止，发送失败告警，不提交任何文件 |
+| `sr_top500_banlist_ad.conf` | 黑名单规则 + 广告过滤 | 否 | 降级沿用本地副本并告警；本地副本也不可用时跳过该文件，继续处理其余文件 |
+
+两个文件默认都从上游 `release` 分支拉取：
+
+- `https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_top500_banlist.conf`
+- `https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_top500_banlist_ad.conf`
+
+### 执行流程
+
+1. **拉取**：每个文件最多尝试 3 次，失败后按 2 秒、4 秒递增间隔重试，单次请求超时 60 秒。
+2. **完整性校验**：
+   - 内容非空，且不是 HTML 错误页；
+   - 同时包含 `[General]` 与 `[Rule]` 配置段；
+   - 规则行不少于 100 条；
+   - 文件体积不小于 16 KB，且不低于本地旧副本的 50%，防止截断内容覆盖正常文件。
+3. **原子写入**：校验通过后先写入 `.part` 临时文件，再替换目标文件，避免半成品残留。
+4. **规则注入**（对 2 个文件执行相同处理）：
+   - 精准剔除上游中的 Binance 域名与 AppleNews `RULE-SET`；
+   - 在 `[Rule]` 头部锚点后插入 `custom_rules` 自定义规则块（同时兼容上游「未包含广告过滤」与「包含广告过滤」两种注释）；
+   - 统一策略动作大小写：`Proxy` → `PROXY`、`direct` → `DIRECT`；
+   - 去除完全重复的规则行，保留首次出现的位置与策略；
+   - 在 `hostname` 行追加 MITM 域名 `*.ddgksf2013.top`、`hub.kelee.one`（已存在则不重复追加）。
+5. **校验与提交**：逐条核对自定义规则是否全部注入成功；工作流将 2 个文件一并 `git add`，有变化才提交并推送。
+
+### 自定义规则配置规范
+
+- 自定义规则集中定义在 `inject_rules.py` 的 `custom_rules` 变量中，采用标准 Shadowrocket 规则语法：`类型,内容,策略`，策略取 `REJECT` / `DIRECT` / `PROXY`。
+- **顺序敏感**：规则按书写顺序生效，Apple 中国区直连、Siri 直连等必须写在对应的 `RULE-SET` 之前，否则会被规则集抢占。
+- 策略大小写由脚本统一处理，新增规则无需关心；规则重复由脚本自动去重。
+- 若上游调整了 `[Rule]` 头部注释导致锚点失效，脚本会回退为「在 `[Rule]` 后直接插入」，并在通知中标记 `⚠️ 未命中，已使用兜底插入`。
+- 需要从上游精准删除的域名、规则链接，分别维护在 `domains_to_remove`、`rules_to_remove` 列表中。
+
+### 使用方式
+
+- **自动执行**：每周一北京时间 01:00 自动运行（对应 cron `0 17 * * 0`）。
+- **手动触发**：在仓库 Actions 页面选择 `Sync and Inject Custom Rules`，点击 `Run workflow`。
+- **本地运行**：在仓库根目录执行 `python inject_rules.py`，脚本会直接拉取并改写当前目录下的 2 个配置文件。
+- **可选环境变量**：
+  - `PUSHDEER_KEY`：配置后推送构建结果通知；
+  - `UPSTREAM_URL` / `UPSTREAM_URL_AD`：覆盖默认上游地址，便于本地调试或使用镜像。
+- **运行环境**：Python 3，仅依赖标准库。
+
+### 通知内容
+
+构建完成后推送的通知包含：每个文件的拉取状态与耗时、规则条目数、注入成功 / 失败条数、锚点命中情况、上游剔除数量、去重前后条目数、MITM 追加情况、构建产物路径与大小。出现文件降级或跳过、注入校验失败时，通知标题会标记为 `⚠️ Shadowrocket 规则同步存在异常`；锚点未精确命中时仅正文提示，不影响标题状态。
+
 ## 规则使用方法
 
 方法一：用 Safari 或 ShadowRocket 扫描二维码即可。  

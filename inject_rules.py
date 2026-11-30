@@ -2,23 +2,68 @@ import re
 import os
 import sys
 import time
+import json
 import urllib.request
 import urllib.parse
-import json
 from datetime import datetime, timedelta, timezone
 
 # 版本信息
-VERSION = "1.5.000"
-file_path = "sr_top500_banlist.conf"
+VERSION = "1.6.000"
 
-# 上游资源地址（与 workflow 中的下载地址保持一致，可用于通知溯源）
-UPSTREAM_URL = os.environ.get(
-    "UPSTREAM_URL",
-    "https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_top500_banlist.conf"
-)
+# ==========================================
+# 同步目标清单：单次执行依次完成每个文件的
+# 「上游拉取 → 完整性校验 → 规则注入」
+# ==========================================
+# required=True：该文件是构建必需品，拉取失败且无可用本地副本时本次构建中止；
+# required=False：拉取失败时自动降级（沿用本地副本或跳过该文件），不影响其余文件。
+CONFIG_TARGETS = [
+    {
+        "name": "sr_top500_banlist.conf",
+        "label": "黑名单（不含广告过滤）",
+        "url_env": "UPSTREAM_URL",
+        "default_url": "https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_top500_banlist.conf",
+        "required": True,
+    },
+    {
+        "name": "sr_top500_banlist_ad.conf",
+        "label": "黑名单 + 广告过滤",
+        "url_env": "UPSTREAM_URL_AD",
+        "default_url": "https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_top500_banlist_ad.conf",
+        "required": False,
+    },
+]
+
+# 拉取与校验参数
+DOWNLOAD_ATTEMPTS = 3          # 单个文件最多尝试次数（含首次）
+DOWNLOAD_TIMEOUT = 60          # 单次请求超时（秒）
+RETRY_BACKOFF_SECONDS = 2      # 重试间隔基数，按 2s、4s 递增
+MIN_CONF_BYTES = 16 * 1024     # 文件体积下限，低于此值视为下载不完整
+MIN_SIZE_RATIO = 0.5           # 新文件不足本地旧文件该比例时，视为内容截断
+MIN_RULE_LINES = 100           # 规则行数量下限，低于此值视为内容异常
 
 # 规则行匹配（形如 "TYPE,内容,策略"），用于条目统计与去重
 rule_line = re.compile(r'^[A-Z][A-Z0-9-]*,')
+
+# 已注入的自定义规则块（用于降级沿用本地副本时先剥离旧块，保证重复注入幂等）
+EXISTING_CUSTOM_BLOCK_RE = re.compile(
+    r'# ={10,}\r?\n'
+    r'# 👇👇👇 自定义规则开始 👇👇👇\r?\n'
+    r'# ={10,}\r?\n'
+    r'.*?'
+    r'# ={10,}\r?\n'
+    r'# 👆👆👆 自定义规则结束 👆👆👆\r?\n'
+    r'# ={10,}\r?\n*',
+    re.S
+)
+
+# 需要追加到 hostname 的 MITM 域名
+MITM_HOSTS = ("*.ddgksf2013.top", "hub.kelee.one")
+
+# 注入锚点：兼容「未包含广告过滤」与「包含广告过滤」两种上游头部注释
+ANCHOR_RE = re.compile(
+    r'(\[Rule\]\s*#\s*#\s*黑名单中包含了 GFWList 中定义的无法访问的网站，剩下的网站直连。'
+    r'\s*#\s*(?:未包含广告过滤|包含广告过滤)\s*#)'
+)
 
 # 脚本计时起点与构建时间（固定使用北京时间，精确到分钟）
 START_TIME = time.perf_counter()
@@ -165,6 +210,7 @@ rules_to_remove = [
     "https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Shadowrocket/AppleNews/AppleNews.list"
 ]
 
+
 # ==========================================
 # 0. 通知发送能力（提前定义，失败场景也能告警）
 # ==========================================
@@ -193,185 +239,392 @@ def send_pushdeer(title, desp):
         print(f"PushDeer 通知发送失败: {e}")
 
 
-def format_fetch_duration():
-    raw_ms = os.environ.get("UPSTREAM_FETCH_DURATION_MS", "").strip()
-    if raw_ms.isdigit():
-        return f"{int(raw_ms) / 1000:.2f} 秒"
-    return "未上报（本地运行）"
+# ==========================================
+# 1. 上游拉取、完整性校验与失败降级
+# ==========================================
+def validate_conf_text(text):
+    """校验上游配置内容是否完整可用，返回 (是否通过, 原因, 规则行数)。"""
+    if not text.strip():
+        return False, "内容为空", 0
+
+    byte_size = len(text.encode("utf-8"))
+    if byte_size < MIN_CONF_BYTES:
+        return False, f"文件体积异常（仅 {byte_size:,} 字节，低于 {MIN_CONF_BYTES:,} 字节下限）", 0
+
+    if text.lstrip().startswith("<"):
+        return False, "响应内容疑似 HTML 错误页（而非规则配置）", 0
+
+    for section in ("[General]", "[Rule]"):
+        if section not in text:
+            return False, f"缺少 {section} 配置段", 0
+
+    rule_count = sum(1 for line in text.split("\n") if rule_line.match(line.strip()))
+    if rule_count < MIN_RULE_LINES:
+        return False, f"规则行数量异常（仅 {rule_count} 条）", rule_count
+
+    return True, "", rule_count
 
 
-# 上游拉取状态：优先采用 workflow 上报结果，本地运行时以文件是否就绪为准
-fetch_status_raw = os.environ.get("UPSTREAM_FETCH_STATUS", "").strip().lower()
-if fetch_status_raw in ("success", "ok", "true"):
-    upstream_ok = True
-elif fetch_status_raw in ("failed", "fail", "false", "error"):
-    upstream_ok = False
-else:
-    upstream_ok = None  # 未知，交由文件状态判定
+def fetch_upstream(url):
+    """下载上游配置，返回原始字节内容。"""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"Shadowrocket-Rules-Injector/{VERSION}",
+            "Cache-Control": "no-cache",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as response:
+        return response.read()
 
-if not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
-    missing_reason = "上游文件不存在" if not os.path.exists(file_path) else "上游文件为空（可能下载失败）"
-    fail_desp = "\n".join([
+
+def sync_target(target):
+    """拉取单个目标文件（含重试、校验与降级），返回处理结果。"""
+    path = target["name"]
+    url = os.environ.get(target["url_env"], "").strip() or target["default_url"]
+    started = time.perf_counter()
+    last_reason = ""
+    attempts = 0
+
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        attempts = attempt
+        try:
+            raw = fetch_upstream(url)
+            text = raw.decode("utf-8")
+            ok, reason, rule_count = validate_conf_text(text)
+
+            # 完整性校验：与本地旧副本对比，防止截断内容覆盖正常文件
+            if ok and os.path.exists(path):
+                old_size = os.path.getsize(path)
+                if old_size > 0 and len(raw) < old_size * MIN_SIZE_RATIO:
+                    ok = False
+                    reason = (
+                        f"新文件仅 {len(raw):,} 字节，不足本地旧文件 {old_size:,} 字节的 "
+                        f"{MIN_SIZE_RATIO:.0%}，疑似内容截断"
+                    )
+
+            if ok:
+                tmp_path = path + ".part"
+                try:
+                    with open(tmp_path, "wb") as f:
+                        f.write(raw)
+                    os.replace(tmp_path, path)
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                print(f"[{path}] 上游拉取成功（第 {attempt} 次尝试，{rule_count:,} 条规则）。")
+                return {
+                    "target": target,
+                    "path": path,
+                    "url": url,
+                    "status": "success",
+                    "attempts": attempt,
+                    "duration": time.perf_counter() - started,
+                    "rule_count": rule_count,
+                    "size": len(raw),
+                    "reason": "",
+                    "note": "",
+                }
+
+            last_reason = reason
+            print(f"[{path}] 第 {attempt}/{DOWNLOAD_ATTEMPTS} 次校验未通过：{reason}")
+
+        except Exception as exc:
+            last_reason = f"{type(exc).__name__}: {exc}"
+            print(f"[{path}] 第 {attempt}/{DOWNLOAD_ATTEMPTS} 次拉取失败：{last_reason}")
+
+        if attempt < DOWNLOAD_ATTEMPTS:
+            time.sleep(RETRY_BACKOFF_SECONDS * attempt)
+
+    duration = time.perf_counter() - started
+
+    # 降级：非必需文件在拉取失败后沿用本地已有副本
+    if not target["required"] and os.path.exists(path) and os.path.getsize(path) > 0:
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                local_text = f.read()
+            local_ok, local_reason, local_rule_count = validate_conf_text(local_text)
+        except Exception as exc:
+            local_ok, local_reason, local_rule_count = False, f"{type(exc).__name__}: {exc}", 0
+
+        if local_ok:
+            print(f"[{path}] 上游拉取失败，已降级沿用本地副本（{local_rule_count:,} 条规则）。")
+            return {
+                "target": target,
+                "path": path,
+                "url": url,
+                "status": "degraded",
+                "attempts": attempts,
+                "duration": duration,
+                "rule_count": local_rule_count,
+                "size": os.path.getsize(path),
+                "reason": last_reason,
+                "note": "已降级沿用本地副本",
+            }
+
+        last_reason = f"{last_reason}；本地副本同样不可用（{local_reason}）"
+
+    if target["required"]:
+        print(f"[{path}] 必需文件上游拉取失败，本次构建中止（不采用本地旧副本）：{last_reason}")
+        note = "必需文件拉取失败，流程已中止"
+    else:
+        print(f"[{path}] 上游拉取失败，且无可用本地副本，已跳过该文件：{last_reason}")
+        note = "无可用本地副本，已跳过该文件"
+
+    return {
+        "target": target,
+        "path": path,
+        "url": url,
+        "status": "failed",
+        "attempts": attempts,
+        "duration": duration,
+        "rule_count": 0,
+        "size": 0,
+        "reason": last_reason,
+        "note": note,
+    }
+
+
+# ==========================================
+# 2. 单文件规则注入
+# ==========================================
+def inject_into(item):
+    """对单个已就绪的配置文件执行过滤、注入、规范化、去重与 MITM 追加。"""
+    path = item["path"]
+    with open(path, 'r', encoding='utf-8', newline='') as f:
+        content = f.read()
+
+    newline = "\r\n" if "\r\n" in content else "\n"
+
+    # 降级沿用本地副本时，文件内可能已存在上次注入的规则块，先剥离以保证幂等
+    if EXISTING_CUSTOM_BLOCK_RE.search(content):
+        content = EXISTING_CUSTOM_BLOCK_RE.sub("", content, count=1)
+
+    # 上游原始条目数（规则行）
+    upstream_rule_count = sum(1 for line in content.split('\n') if rule_line.match(line.strip()))
+
+    # 2.1 过滤掉旧的规则（Binance 和 AppleNews）
+    filtered_lines = []
+    removed_upstream_count = 0
+    for line in content.split('\n'):
+        if not line.strip().startswith('#'):
+            # 检查是否命中要删除的 Binance 域名
+            if any(f",{domain}," in line for domain in domains_to_remove):
+                removed_upstream_count += 1
+                continue
+
+            # 检查是否命中要删除的具体 RULE-SET 链接
+            if any(rule in line for rule in rules_to_remove):
+                removed_upstream_count += 1
+                continue
+
+        filtered_lines.append(line)
+
+    content = '\n'.join(filtered_lines)
+
+    # 2.2 插入自定义规则块
+    match = ANCHOR_RE.search(content)
+    anchor_matched = match is not None
+    if match:
+        # 统一插入格式：锚点行 → 自定义块 → 两个空行 → 原上游内容，保证重复注入结果一致
+        remainder = content[match.end():].lstrip("\r\n")
+        content = (
+            content[:match.end()]
+            + newline + custom_rules.strip() + newline * 3
+            + remainder
+        )
+    else:
+        # 兜底防错
+        content = content.replace('[Rule]', '[Rule]' + newline + custom_rules.strip() + newline, 1)
+
+    # 校验自定义规则注入结果（按单条规则逐一核对是否存在）
+    injected_rule_lines = [
+        line.strip() for line in custom_rules.strip().split('\n')
+        if line.strip() and not line.strip().startswith('#')
+    ]
+    content_line_set = {line.strip() for line in content.split('\n')}
+    inject_failed = [line for line in injected_rule_lines if line not in content_line_set]
+    inject_ok = len(injected_rule_lines) - len(inject_failed)
+
+    # 2.3 统一策略动作大小写
+    # [ \t]* 只匹配空格和制表符，不匹配换行符。
+    # (?=\r|\n|$|#) 是前瞻断言，只判断后面是不是换行或注释，但不去替换它们。
+    content = re.sub(r',[ \t]*Proxy[ \t]*(?=\r|\n|$|#)', r',PROXY', content, flags=re.IGNORECASE)
+    content = re.sub(r',[ \t]*direct[ \t]*(?=\r|\n|$|#)', r',DIRECT', content, flags=re.IGNORECASE)
+
+    # 2.4 去除完全重复的规则行（保留首次出现的位置与策略）
+    # 只处理形如 "TYPE,内容,策略" 的规则行，不触碰 [Section] 段头与 hostname 等配置行。
+    pre_dedup_rule_count = sum(1 for line in content.split('\n') if rule_line.match(line.strip()))
+    seen_rules = set()
+    deduped_lines = []
+    removed_duplicates = 0
+    for line in content.split('\n'):
+        key = line.strip()
+        if rule_line.match(key):
+            if key in seen_rules:
+                removed_duplicates += 1
+                continue
+            seen_rules.add(key)
+        deduped_lines.append(line)
+    content = '\n'.join(deduped_lines)
+    post_dedup_rule_count = len(seen_rules)
+
+    # 2.5 追加 MITM hostname（按整行判断，避免重复运行时重复追加）
+    def _append_mitm_hosts(match):
+        line = match.group(0)
+        if "*.googlevideo.com" not in line.lower():
+            return line
+        missing = [host for host in MITM_HOSTS if host.lower() not in line.lower()]
+        return line + "".join(f",{host}" for host in missing)
+
+    content = re.sub(r'hostname\s*=\s*[^\n]*', _append_mitm_hosts, content, flags=re.IGNORECASE)
+    mitm_applied = all(host.lower() in content.lower() for host in MITM_HOSTS)
+
+    with open(path, 'w', encoding='utf-8', newline='') as f:
+        f.write(content)
+
+    item["inject"] = {
+        "upstream_rule_count": upstream_rule_count,
+        "removed_upstream_count": removed_upstream_count,
+        "inject_ok": inject_ok,
+        "inject_failed": inject_failed,
+        "anchor_matched": anchor_matched,
+        "pre_dedup_rule_count": pre_dedup_rule_count,
+        "post_dedup_rule_count": post_dedup_rule_count,
+        "removed_duplicates": removed_duplicates,
+        "mitm_applied": mitm_applied,
+        "size": os.path.getsize(path),
+    }
+    return item
+
+
+# ==========================================
+# 3. 通知内容组装
+# ==========================================
+STATUS_TEXT = {
+    "success": "✅ 成功",
+    "degraded": "⚠️ 降级（沿用本地副本）",
+    "failed": "❌ 失败",
+}
+
+
+def describe_fetch(item):
+    lines = [f"- **{item['path']}**（{item['target']['label']}）：{STATUS_TEXT[item['status']]}"]
+    if item["status"] in ("success", "degraded"):
+        lines.append(f"  - 规则条目：**{item['rule_count']:,} 条**；文件大小：{item['size']:,} 字节")
+    lines.append(f"  - 拉取尝试：{item['attempts']} 次；耗时：{item['duration']:.2f} 秒")
+    if item["reason"]:
+        lines.append(f"  - 失败原因：{item['reason']}")
+    if item["note"]:
+        lines.append(f"  - 处理方式：{item['note']}")
+    lines.append(f"  - 上游来源：{item['url']}")
+    return lines
+
+
+def describe_injection(item):
+    if "inject" not in item:
+        return [f"- **{item['path']}**：未执行注入（文件不可用）"]
+    s = item["inject"]
+    anchor_text = "✅ 精确命中" if s["anchor_matched"] else "⚠️ 未命中，已使用兜底插入"
+    lines = [
+        f"- **{item['path']}**：注入成功 **{s['inject_ok']} 条**，失败 **{len(s['inject_failed'])} 条**",
+        f"  - 注入锚点：{anchor_text}",
+        f"  - 上游原始条目：**{s['upstream_rule_count']:,} 条**；精准剔除：**{s['removed_upstream_count']} 条**",
+        f"  - 原始条目：**{s['pre_dedup_rule_count']:,} 条** → 去重后 **{s['post_dedup_rule_count']:,} 条**（删除 {s['removed_duplicates']:,} 条）",
+        f"  - MITM hostname 追加：{'✅ 已追加' if s['mitm_applied'] else '⚠️ 未匹配到 hostname 行'}",
+    ]
+    if s["inject_failed"]:
+        lines.append("  - 注入失败明细：")
+        lines.extend(f"    - {rule}" for rule in s["inject_failed"])
+    return lines
+
+
+def build_report(results):
+    fetch_lines = []
+    inject_lines = []
+    for item in results:
+        fetch_lines.extend(describe_fetch(item))
+        inject_lines.extend(describe_injection(item))
+
+    output_lines = []
+    for item in results:
+        if "inject" in item:
+            output_lines.append(f"- {os.path.abspath(item['path'])}：**{item['inject']['size']:,} 字节**")
+
+    return "\n".join([
         f"**🕒 构建时间**：{BUILD_TIME}（北京时间）",
         "",
-        "**📥 一、上游资源拉取**",
-        f"- 拉取状态：❌ **失败**",
-        f"- 失败原因：{missing_reason}",
-        f"- 条目总数：**0 条**",
-        f"- 拉取耗时：**{format_fetch_duration()}**",
-        f"- 上游来源：{UPSTREAM_URL}",
+        "**📥 一、上游资源拉取与校验**",
+        *fetch_lines,
+        "",
+        "**🧩 二、规则注入结果**",
+        *inject_lines,
+        "",
+        "**📦 三、构建产物与耗时**",
+        *output_lines,
+        f"- 脚本总耗时：**{time.perf_counter() - START_TIME:.2f} 秒**",
+        f"- 脚本版本：v{VERSION}",
+    ])
+
+
+def send_failure_report(results, pending_names):
+    """必需文件拉取失败时的失败通知。"""
+    fetch_lines = []
+    for item in results:
+        fetch_lines.extend(describe_fetch(item))
+    for name in pending_names:
+        fetch_lines.append(f"- **{name}**：未执行（前序文件失败，流程已中止）")
+
+    desp = "\n".join([
+        f"**🕒 构建时间**：{BUILD_TIME}（北京时间）",
+        "",
+        "**📥 一、上游资源拉取与校验**",
+        *fetch_lines,
         "",
         "**🧩 二、规则注入结果**",
         "- 注入成功：**0 条**",
         "- 注入失败：**未执行**",
-        "- 说明：上游文件不可用，注入流程已中止。",
+        "- 说明：必需的上游配置文件不可用，注入流程已中止。",
         "",
         "**📦 三、构建产物与耗时**",
         f"- 脚本总耗时：**{time.perf_counter() - START_TIME:.2f} 秒**",
         "- 输出文件：未生成",
         f"- 脚本版本：v{VERSION}",
     ])
-    print(f"{missing_reason}: {file_path}")
-    send_pushdeer(f"❌ Shadowrocket 规则同步失败 (v{VERSION}) · {BUILD_TIME}", fail_desp)
-    sys.exit(1)
+    send_pushdeer(f"❌ Shadowrocket 规则同步失败 (v{VERSION}) · {BUILD_TIME}", desp)
 
-with open(file_path, 'r', encoding='utf-8') as f:
-    content = f.read()
-
-# 上游拉取状态兜底：文件可读即视为拉取成功
-if upstream_ok is None:
-    upstream_ok = True
-
-# 上游原始条目数（规则行）
-upstream_rule_count = sum(1 for line in content.split('\n') if rule_line.match(line.strip()))
 
 # ==========================================
-# 1. 过滤掉旧的规则（Binance 和 AppleNews）
+# 4. 主流程：逐文件拉取 → 校验 → 注入
 # ==========================================
-lines = content.split('\n')
-filtered_lines = []
-removed_upstream_count = 0
-for line in lines:
-    if not line.strip().startswith('#'):
-        # 检查是否命中要删除的 Binance 域名
-        if any(f",{domain}," in line for domain in domains_to_remove):
-            removed_upstream_count += 1
-            continue  
-            
-        # 检查是否命中要删除的具体 RULE-SET 链接
-        if any(rule in line for rule in rules_to_remove):
-            removed_upstream_count += 1
-            continue  
-            
-    filtered_lines.append(line)
+results = []
+for index, target in enumerate(CONFIG_TARGETS):
+    item = sync_target(target)
+    results.append(item)
 
-content = '\n'.join(filtered_lines)
+    if item["status"] == "failed" and target["required"]:
+        pending = [t["name"] for t in CONFIG_TARGETS[index + 1:]]
+        send_failure_report(results, pending)
+        sys.exit(1)
 
-# ==========================================
-# 2. 插入自定义规则块
-# ==========================================
-anchor = r'(\[Rule\]\s*#\s*# 黑名单中包含了 GFWList 中定义的无法访问的网站，剩下的网站直连。\s*# 未包含广告过滤\s*#)'
-
-anchor_matched = bool(re.search(anchor, content))
-if anchor_matched:
-    content = re.sub(anchor, r'\1\n' + custom_rules.strip() + '\n', content, count=1)
-else:
-    # 兜底防错
-    content = content.replace('[Rule]', '[Rule]\n' + custom_rules.strip() + '\n', 1)
-
-# 校验自定义规则注入结果（按单条规则逐一核对是否存在）
-injected_rule_lines = [
-    line.strip() for line in custom_rules.strip().split('\n')
-    if line.strip() and not line.strip().startswith('#')
-]
-content_line_set = {line.strip() for line in content.split('\n')}
-inject_failed = [line for line in injected_rule_lines if line not in content_line_set]
-inject_ok = len(injected_rule_lines) - len(inject_failed)
+for item in results:
+    if item["status"] == "failed":
+        continue
+    inject_into(item)
+    s = item["inject"]
+    print(
+        f"版本 {VERSION}: {item['path']} 注入完成（成功 {s['inject_ok']} 条 / 失败 {len(s['inject_failed'])} 条，"
+        f"删除重复 {s['removed_duplicates']} 条）。"
+    )
 
 # ==========================================
-# 2.5 统一策略动作大小写
+# 5. 汇总构建结果并发送 PushDeer 通知
 # ==========================================
-# [ \t]* 只匹配空格和制表符，不匹配换行符。
-# (?=\r|\n|$|#) 是前瞻断言，只判断后面是不是换行或注释，但不去替换它们。
-content = re.sub(r',[ \t]*Proxy[ \t]*(?=\r|\n|$|#)', r',PROXY', content, flags=re.IGNORECASE)
-content = re.sub(r',[ \t]*direct[ \t]*(?=\r|\n|$|#)', r',DIRECT', content, flags=re.IGNORECASE)
+inject_failed_total = sum(len(item["inject"]["inject_failed"]) for item in results if "inject" in item)
+has_degraded = any(item["status"] == "degraded" for item in results)
+has_failed = any(item["status"] == "failed" for item in results)
+overall_ok = not inject_failed_total and not has_degraded and not has_failed
 
-# ==========================================
-# 2.6 去除完全重复的规则行（保留首次出现的位置与策略）
-# ==========================================
-# 只处理形如 "TYPE,内容,策略" 的规则行，不触碰 [Section] 段头与 hostname 等配置行。
-pre_dedup_rule_count = sum(1 for line in content.split('\n') if rule_line.match(line.strip()))
-seen_rules = set()
-deduped_lines = []
-removed_duplicates = 0
-for line in content.split('\n'):
-    key = line.strip()
-    if rule_line.match(key):
-        if key in seen_rules:
-            removed_duplicates += 1
-            continue
-        seen_rules.add(key)
-    deduped_lines.append(line)
-content = '\n'.join(deduped_lines)
-post_dedup_rule_count = len(seen_rules)
-
-# ==========================================
-# 3. 追加 MITM hostname
-# ==========================================
-content = re.sub(
-    r'(hostname\s*=\s*.*?\*\.googlevideo\.com)', 
-    r'\1,*.ddgksf2013.top,hub.kelee.one',
-    content, 
-    flags=re.IGNORECASE
-)
-
-with open(file_path, 'w', encoding='utf-8') as f:
-    f.write(content)
-
-print(f"版本 {VERSION}: 规则修改、注入、大小写规范化及去重(已删除 {removed_duplicates} 条重复规则)成功！")
-
-# ==========================================
-# 4. 汇总构建结果并发送 PushDeer 通知
-# ==========================================
-total_seconds = time.perf_counter() - START_TIME
-abs_file_path = os.path.abspath(file_path)
-file_size = os.path.getsize(file_path)
-overall_ok = bool(upstream_ok) and not inject_failed
-
-upstream_status_text = "✅ 成功" if upstream_ok else "❌ 失败"
-anchor_text = "✅ 精确命中" if anchor_matched else "⚠️ 未命中，已使用兜底插入"
-if inject_failed:
-    fail_detail_line = "- 失败明细：\n" + "\n".join(f"  - {item}" for item in inject_failed)
-else:
-    fail_detail_line = "- 失败明细：无"
-
-desp = "\n".join([
-    f"**🕒 构建时间**：{BUILD_TIME}（北京时间）",
-    "",
-    "**📥 一、上游资源拉取**",
-    f"- 拉取状态：{upstream_status_text}",
-    f"- 条目总数：**{upstream_rule_count:,} 条**",
-    f"- 拉取耗时：**{format_fetch_duration()}**",
-    f"- 上游来源：{UPSTREAM_URL}",
-    "",
-    "**🧩 二、规则注入结果**",
-    f"- 注入成功：**{inject_ok} 条**",
-    f"- 注入失败：**{len(inject_failed)} 条**",
-    fail_detail_line,
-    f"- 注入锚点：{anchor_text}",
-    f"- 上游精准剔除：**{removed_upstream_count} 条**",
-    "",
-    "**🧹 三、数据去重统计**",
-    f"- 原始条目：**{pre_dedup_rule_count:,} 条**",
-    f"- 去重后条目：**{post_dedup_rule_count:,} 条**",
-    f"- 过滤重复条目：**{removed_duplicates:,} 条**",
-    "",
-    "**📦 四、构建产物与耗时**",
-    f"- 脚本总耗时：**{total_seconds:.2f} 秒**",
-    f"- 输出文件：{abs_file_path}",
-    f"- 文件大小：**{file_size:,} 字节**",
-    f"- 脚本版本：v{VERSION}",
-])
-
+desp = build_report(results)
 title_prefix = "✅ Shadowrocket 规则同步成功" if overall_ok else "⚠️ Shadowrocket 规则同步存在异常"
 send_pushdeer(f"{title_prefix} (v{VERSION}) · {BUILD_TIME}", desp)
