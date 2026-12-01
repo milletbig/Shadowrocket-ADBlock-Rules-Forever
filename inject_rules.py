@@ -8,38 +8,84 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 # 版本信息
-VERSION = "1.6.000"
+VERSION = "1.7.000"
+
+# 上游发布地址前缀（release 分支）
+UPSTREAM_RELEASE_BASE = (
+    "https://raw.githubusercontent.com/Johnshall/"
+    "Shadowrocket-ADBlock-Rules-Forever/release/"
+)
+
+# 拉取与校验参数
+DOWNLOAD_ATTEMPTS = 3              # 单个文件最多尝试次数（含首次）
+DOWNLOAD_TIMEOUT = 60              # 单次请求超时（秒）
+RETRY_BACKOFF_SECONDS = 2          # 重试间隔基数，按 2s、4s 递增
+DOWNLOAD_INTERVAL_SECONDS = 1      # 相邻文件下载间隔，规避 GitHub Raw 突发限流
+MIN_SIZE_RATIO = 0.5               # 新文件不足本地旧文件该比例时，视为内容截断
+
+# 注入类文件（黑名单两种版本）的校验阈值
+INJECTED_MIN_CONF_BYTES = 16 * 1024
+INJECTED_MIN_RULE_LINES = 100
+# 纯同步类文件的校验阈值（需兼容 sr_backcn.conf 等小体积配置）
+SYNC_MIN_CONF_BYTES = 512
+SYNC_MIN_RULE_LINES = 1
+
+
+def _mirror_target(name, label):
+    """构造「仅同步、不注入」的配置目标。"""
+    return {
+        "name": name,
+        "label": label,
+        "url_env": None,
+        "default_url": UPSTREAM_RELEASE_BASE + name,
+        "required": False,
+        "inject": False,
+        "min_bytes": SYNC_MIN_CONF_BYTES,
+        "min_rules": SYNC_MIN_RULE_LINES,
+    }
+
 
 # ==========================================
 # 同步目标清单：单次执行依次完成每个文件的
-# 「上游拉取 → 完整性校验 → 规则注入」
+# 「上游拉取 → 完整性校验 →（可选）规则注入」
 # ==========================================
-# required=True：该文件是构建必需品，拉取失败且无可用本地副本时本次构建中止；
-# required=False：拉取失败时自动降级（沿用本地副本或跳过该文件），不影响其余文件。
+# required=True：该文件是构建必需品，拉取失败时本次构建中止；
+# required=False：拉取失败时自动降级（沿用本地副本或跳过），不影响其余文件；
+# inject=True：在同步基础上追加自定义规则注入。
 CONFIG_TARGETS = [
     {
         "name": "sr_top500_banlist.conf",
         "label": "黑名单（不含广告过滤）",
         "url_env": "UPSTREAM_URL",
-        "default_url": "https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_top500_banlist.conf",
+        "default_url": UPSTREAM_RELEASE_BASE + "sr_top500_banlist.conf",
         "required": True,
+        "inject": True,
+        "min_bytes": INJECTED_MIN_CONF_BYTES,
+        "min_rules": INJECTED_MIN_RULE_LINES,
     },
     {
         "name": "sr_top500_banlist_ad.conf",
         "label": "黑名单 + 广告过滤",
         "url_env": "UPSTREAM_URL_AD",
-        "default_url": "https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_top500_banlist_ad.conf",
+        "default_url": UPSTREAM_RELEASE_BASE + "sr_top500_banlist_ad.conf",
         "required": False,
+        "inject": True,
+        "min_bytes": INJECTED_MIN_CONF_BYTES,
+        "min_rules": INJECTED_MIN_RULE_LINES,
     },
+    _mirror_target("sr_top500_whitelist.conf", "白名单（不含广告过滤）"),
+    _mirror_target("sr_top500_whitelist_ad.conf", "白名单 + 广告过滤"),
+    _mirror_target("sr_cnip.conf", "国内外划分（不含广告过滤）"),
+    _mirror_target("sr_cnip_ad.conf", "国内外划分 + 广告过滤"),
+    _mirror_target("sr_backcn.conf", "回国规则（不含广告过滤）"),
+    _mirror_target("sr_backcn_ad.conf", "回国规则 + 广告过滤"),
+    _mirror_target("sr_direct_banad.conf", "全局直连 + 去广告"),
+    _mirror_target("sr_proxy_banad.conf", "全局代理 + 去广告"),
+    _mirror_target("sr_ad_only.conf", "仅去广告规则"),
+    _mirror_target("sr_adb.conf", "去广告规则（adb）"),
+    _mirror_target("lazy.conf", "懒人配置"),
+    _mirror_target("lazy_group.conf", "懒人配置（含策略组）"),
 ]
-
-# 拉取与校验参数
-DOWNLOAD_ATTEMPTS = 3          # 单个文件最多尝试次数（含首次）
-DOWNLOAD_TIMEOUT = 60          # 单次请求超时（秒）
-RETRY_BACKOFF_SECONDS = 2      # 重试间隔基数，按 2s、4s 递增
-MIN_CONF_BYTES = 16 * 1024     # 文件体积下限，低于此值视为下载不完整
-MIN_SIZE_RATIO = 0.5           # 新文件不足本地旧文件该比例时，视为内容截断
-MIN_RULE_LINES = 100           # 规则行数量下限，低于此值视为内容异常
 
 # 规则行匹配（形如 "TYPE,内容,策略"），用于条目统计与去重
 rule_line = re.compile(r'^[A-Z][A-Z0-9-]*,')
@@ -242,25 +288,26 @@ def send_pushdeer(title, desp):
 # ==========================================
 # 1. 上游拉取、完整性校验与失败降级
 # ==========================================
-def validate_conf_text(text):
+def validate_conf_text(text, min_bytes, min_rules, require_general):
     """校验上游配置内容是否完整可用，返回 (是否通过, 原因, 规则行数)。"""
     if not text.strip():
         return False, "内容为空", 0
 
     byte_size = len(text.encode("utf-8"))
-    if byte_size < MIN_CONF_BYTES:
-        return False, f"文件体积异常（仅 {byte_size:,} 字节，低于 {MIN_CONF_BYTES:,} 字节下限）", 0
+    if byte_size < min_bytes:
+        return False, f"文件体积异常（仅 {byte_size:,} 字节，低于 {min_bytes:,} 字节下限）", 0
 
     if text.lstrip().startswith("<"):
         return False, "响应内容疑似 HTML 错误页（而非规则配置）", 0
 
-    for section in ("[General]", "[Rule]"):
-        if section not in text:
-            return False, f"缺少 {section} 配置段", 0
+    if "[Rule]" not in text:
+        return False, "缺少 [Rule] 配置段", 0
+    if require_general and "[General]" not in text:
+        return False, "缺少 [General] 配置段", 0
 
     rule_count = sum(1 for line in text.split("\n") if rule_line.match(line.strip()))
-    if rule_count < MIN_RULE_LINES:
-        return False, f"规则行数量异常（仅 {rule_count} 条）", rule_count
+    if rule_count < min_rules:
+        return False, f"规则行数量异常（仅 {rule_count} 条，低于 {min_rules} 条下限）", rule_count
 
     return True, "", rule_count
 
@@ -281,7 +328,8 @@ def fetch_upstream(url):
 def sync_target(target):
     """拉取单个目标文件（含重试、校验与降级），返回处理结果。"""
     path = target["name"]
-    url = os.environ.get(target["url_env"], "").strip() or target["default_url"]
+    env_url = os.environ.get(target["url_env"], "").strip() if target["url_env"] else ""
+    url = env_url or target["default_url"]
     started = time.perf_counter()
     last_reason = ""
     attempts = 0
@@ -291,7 +339,8 @@ def sync_target(target):
         try:
             raw = fetch_upstream(url)
             text = raw.decode("utf-8")
-            ok, reason, rule_count = validate_conf_text(text)
+            ok, reason, rule_count = validate_conf_text(
+                text, target["min_bytes"], target["min_rules"], target["inject"])
 
             # 完整性校验：与本地旧副本对比，防止截断内容覆盖正常文件
             if ok and os.path.exists(path):
@@ -343,7 +392,8 @@ def sync_target(target):
         try:
             with open(path, "r", encoding="utf-8", newline="") as f:
                 local_text = f.read()
-            local_ok, local_reason, local_rule_count = validate_conf_text(local_text)
+            local_ok, local_reason, local_rule_count = validate_conf_text(
+                local_text, target["min_bytes"], target["min_rules"], target["inject"])
         except Exception as exc:
             local_ok, local_reason, local_rule_count = False, f"{type(exc).__name__}: {exc}", 0
 
@@ -539,28 +589,62 @@ def describe_injection(item):
     return lines
 
 
+SYNC_STATUS_TEXT = {
+    "success": "✅ 成功",
+    "degraded": "⚠️ 降级（沿用本地副本）",
+    "failed": "❌ 失败（无可用副本）",
+}
+
+
+def describe_sync(item):
+    """同步类文件的单行摘要。"""
+    line = f"- **{item['path']}**（{item['target']['label']}）：{SYNC_STATUS_TEXT[item['status']]}"
+    if item["status"] != "failed":
+        line += f"，{item['size']:,} 字节"
+    if item["reason"]:
+        line += f"；{item['reason']}"
+    return [line]
+
+
 def build_report(results):
+    injected = [item for item in results if item["target"]["inject"]]
+    mirrored = [item for item in results if not item["target"]["inject"]]
+
     fetch_lines = []
     inject_lines = []
-    for item in results:
+    for item in injected:
         fetch_lines.extend(describe_fetch(item))
         inject_lines.extend(describe_injection(item))
 
+    sync_lines = []
+    for item in mirrored:
+        sync_lines.extend(describe_sync(item))
+
     output_lines = []
-    for item in results:
+    for item in injected:
         if "inject" in item:
             output_lines.append(f"- {os.path.abspath(item['path'])}：**{item['inject']['size']:,} 字节**")
+
+    ready_count = sum(1 for item in results if item["status"] != "failed")
+    coverage = (
+        f"{ready_count}/{len(CONFIG_TARGETS)} 个配置文件就绪"
+        f"（注入 {len(injected)} 个 + 同步 {len(mirrored)} 个）"
+    )
 
     return "\n".join([
         f"**🕒 构建时间**：{BUILD_TIME}（北京时间）",
         "",
-        "**📥 一、上游资源拉取与校验**",
+        "**📥 一、注入文件的上游拉取与校验**",
         *fetch_lines,
         "",
         "**🧩 二、规则注入结果**",
         *inject_lines,
         "",
-        "**📦 三、构建产物与耗时**",
+        "**🔄 三、其余配置文件同步**",
+        *sync_lines,
+        f"- 完整性核对：**{coverage}**",
+        "",
+        "**📦 四、构建产物与耗时**",
         *output_lines,
         f"- 脚本总耗时：**{time.perf_counter() - START_TIME:.2f} 秒**",
         f"- 脚本版本：v{VERSION}",
@@ -571,7 +655,10 @@ def send_failure_report(results, pending_names):
     """必需文件拉取失败时的失败通知。"""
     fetch_lines = []
     for item in results:
-        fetch_lines.extend(describe_fetch(item))
+        if item["target"]["inject"]:
+            fetch_lines.extend(describe_fetch(item))
+        else:
+            fetch_lines.extend(describe_sync(item))
     for name in pending_names:
         fetch_lines.append(f"- **{name}**：未执行（前序文件失败，流程已中止）")
 
@@ -595,10 +682,13 @@ def send_failure_report(results, pending_names):
 
 
 # ==========================================
-# 4. 主流程：逐文件拉取 → 校验 → 注入
+# 4. 主流程：逐文件拉取 → 校验 →（可选）注入
 # ==========================================
 results = []
 for index, target in enumerate(CONFIG_TARGETS):
+    if index > 0 and DOWNLOAD_INTERVAL_SECONDS > 0:
+        time.sleep(DOWNLOAD_INTERVAL_SECONDS)
+
     item = sync_target(target)
     results.append(item)
 
@@ -608,7 +698,7 @@ for index, target in enumerate(CONFIG_TARGETS):
         sys.exit(1)
 
 for item in results:
-    if item["status"] == "failed":
+    if item["status"] == "failed" or not item["target"]["inject"]:
         continue
     inject_into(item)
     s = item["inject"]

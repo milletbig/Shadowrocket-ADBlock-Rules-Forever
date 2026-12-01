@@ -2,7 +2,7 @@
 
 ### 试更新公告
 
-由于原作者 [h2y](https://github.com/h2y) 已停止维护 [Shadowrocket-ADBlock-Rules](https://github.com/h2y/Shadowrocket-ADBlock-Rules)，Shadowrocket 再无划分如此细致精美的规则。因此我决定用自己有限的能力和技术对该项目以个人的理解进行更新与维护。**所有规则都会在每天北京时间 8:00 更新发布。**
+由于原作者 [h2y](https://github.com/h2y) 已停止维护 [Shadowrocket-ADBlock-Rules](https://github.com/h2y/Shadowrocket-ADBlock-Rules)，Shadowrocket 再无划分如此细致精美的规则。因此我决定用自己有限的能力和技术对该项目以个人的理解进行更新与维护。**上游规则每天北京时间 8:00 更新发布，本仓库每周一凌晨自动同步并注入自定义规则（详见下文）。**
 
 ### 写在前面 —— 请保护好自己
 
@@ -16,7 +16,7 @@
 
 这里是一系列好用的Shadowrocket规则，针对 [Shadowrocket](https://liguangming.com/Shadowrocket) 开发，支持广告过滤。规则定义了哪些网站可以直连，哪些必须走代理，规则是一个纯文本文件，无法提供魔法上网功能。使用 Python 按照一定的规则和模板定期自动生成，并且使用开源的力量，集众人之力逐渐完善。
 
-**正在使用手机浏览本页面的用户 [请点击这里](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever) ，查看完整的说明文档。**
+**正在使用手机浏览本页面的用户 [请点击这里](https://github.com/milletbig/Shadowrocket-ADBlock-Rules-Forever) ，查看完整的说明文档。**
 
 **本规则具有以下特点：**
 
@@ -29,13 +29,13 @@
 - 将 [Apple及其CDN域名](https://raw.githubusercontent.com/felixonmars/dnsmasq-china-list/master/apple.china.conf) 进行优化；
 - 方便的快捷指令与自动化联动，每天自动更新规则；
 - 增加使用代理组的懒人配置；
-- 由于世界排名 top 500 网站列表已无法通过无账户/免费方式取得，故原来的 top500 检测方法失效。我已根据旧的 top500 榜单重构了新的 top500 网站连接情况表。**同时，希望大家可以帮助 pull requests 一份最新的 top500 榜单: [格式](https://github.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/blob/build/factory/resultant/top500_manual.list)**
-- **所有发布的规则都会在每天北京时间 8:00 更新发布**
+- 由于世界排名 top 500 网站列表已无法通过无账户/免费方式取得，故原来的 top500 检测方法失效。我已根据旧的 top500 榜单重构了新的 top500 网站连接情况表。**同时，希望大家可以帮助 pull requests 一份最新的 top500 榜单: [格式](https://github.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/blob/build/factory/resultant/top500_manual.list)**（该榜单仅存在于上游 `build` 分支）
+- **上游规则每天北京时间 8:00 更新发布，本仓库每周一凌晨自动同步并注入自定义规则（详见下文）**
 
 
 ## 规则列表
 
-![规则选择指南](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/guide.png)
+![规则选择指南](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/guide.png)
 
 规则 | 规定代理的网站 | 规定直连的网站 
 --- | ----------- | ------------- 
@@ -62,38 +62,40 @@
 
 ### 流程变更说明
 
-- 变更前：工作流每次只下载并注入 `sr_top500_banlist.conf` 一个文件；`sr_top500_banlist_ad.conf` 由上游直接发布，未叠加自定义规则。
-- 变更后：单次执行会依次完成 2 个配置文件的「拉取 → 完整性校验 → 规则注入 → 提交」，两者使用同一套注入逻辑，各自独立校验，任一文件失败不会阻断另一文件（必需文件除外）。
+- 变更前：工作流每次只下载并注入 `sr_top500_banlist.conf` 一个文件；`sr_top500_banlist_ad.conf` 由上游直接发布，未叠加自定义规则；其余配置文件不参与同步。
+- 变更后：单次执行会依次完成 14 个配置文件的同步（其中 2 个额外注入自定义规则）并统一提交，确保与上游配置不遗漏。
 - 重复执行是幂等的：降级沿用本地副本时会先剥离已有的自定义规则块再重新注入，不会造成规则块或 MITM 域名重复膨胀。
 
 ### 同步的配置文件
 
-| 文件 | 作用 | 是否必需 | 拉取失败时的处理 |
+| 文件 | 作用 | 是否注入 | 拉取失败时的处理 |
 | --- | --- | --- | --- |
-| `sr_top500_banlist.conf` | 黑名单规则（不含广告过滤） | 是 | 本次构建中止，发送失败告警，不提交任何文件 |
-| `sr_top500_banlist_ad.conf` | 黑名单规则 + 广告过滤 | 否 | 降级沿用本地副本并告警；本地副本也不可用时跳过该文件，继续处理其余文件 |
+| `sr_top500_banlist.conf` | 黑名单规则（不含广告过滤） | 是 | 必需文件，本次构建中止并发送失败告警，不提交任何文件 |
+| `sr_top500_banlist_ad.conf` | 黑名单规则 + 广告过滤 | 是 | 降级沿用本地副本并告警；本地副本也不可用时跳过该文件，继续处理其余文件 |
+| `sr_top500_whitelist.conf` / `sr_top500_whitelist_ad.conf` | 白名单规则（含 / 不含广告过滤） | 否 | 逐文件降级：保留本地副本并告警，不阻断其他文件 |
+| `sr_cnip.conf` / `sr_cnip_ad.conf` | 国内外划分（含 / 不含广告过滤） | 否 | 同上 |
+| `sr_backcn.conf` / `sr_backcn_ad.conf` | 回国规则（含 / 不含广告过滤） | 否 | 同上 |
+| `sr_direct_banad.conf` / `sr_proxy_banad.conf` | 全局直连 / 全局代理 + 去广告 | 否 | 同上 |
+| `sr_ad_only.conf` / `sr_adb.conf` | 仅去广告规则 | 否 | 同上 |
+| `lazy.conf` / `lazy_group.conf` | 懒人配置（含 / 不含策略组） | 否 | 同上 |
 
-两个文件默认都从上游 `release` 分支拉取：
-
-- `https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_top500_banlist.conf`
-- `https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/sr_top500_banlist_ad.conf`
+全部文件默认从上游 `release` 分支拉取：`https://raw.githubusercontent.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/release/<文件名>`。本仓库对外提供的下载地址统一使用 `https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/<文件名>`。
 
 ### 执行流程
 
-1. **拉取**：每个文件最多尝试 3 次，失败后按 2 秒、4 秒递增间隔重试，单次请求超时 60 秒。
-2. **完整性校验**：
-   - 内容非空，且不是 HTML 错误页；
-   - 同时包含 `[General]` 与 `[Rule]` 配置段；
-   - 规则行不少于 100 条；
-   - 文件体积不小于 16 KB，且不低于本地旧副本的 50%，防止截断内容覆盖正常文件。
+1. **拉取**：按清单顺序下载 14 个文件，单个文件最多尝试 3 次（2 秒、4 秒递增退避），单次请求超时 60 秒；文件之间间隔 1 秒，避免触发 GitHub Raw 的突发限流。
+2. **完整性校验**（阈值分级）：
+   - 公共项：内容非空、非 HTML 错误页、包含 `[Rule]` 配置段、体积不低于本地旧副本的 50%；
+   - 注入文件：额外要求包含 `[General]` 段，体积不小于 16 KB、规则行不少于 100 条；
+   - 其余配置文件：体积不小于 512 字节、规则行不少于 1 条（适配 `sr_backcn.conf`、`sr_ad_only.conf` 等小体积或无 `[General]` 段的配置）。
 3. **原子写入**：校验通过后先写入 `.part` 临时文件，再替换目标文件，避免半成品残留。
-4. **规则注入**（对 2 个文件执行相同处理）：
+4. **规则注入**（仅 2 个黑名单文件）：
    - 精准剔除上游中的 Binance 域名与 AppleNews `RULE-SET`；
    - 在 `[Rule]` 头部锚点后插入 `custom_rules` 自定义规则块（同时兼容上游「未包含广告过滤」与「包含广告过滤」两种注释）；
    - 统一策略动作大小写：`Proxy` → `PROXY`、`direct` → `DIRECT`；
    - 去除完全重复的规则行，保留首次出现的位置与策略；
    - 在 `hostname` 行追加 MITM 域名 `*.ddgksf2013.top`、`hub.kelee.one`（已存在则不重复追加）。
-5. **校验与提交**：逐条核对自定义规则是否全部注入成功；工作流将 2 个文件一并 `git add`，有变化才提交并推送。
+5. **校验与提交**：核对 14 个文件是否全部就绪（2 个注入文件逐条校验自定义规则），工作流将全部 `.conf` 一并 `git add`，有变化才提交并推送。
 
 ### 自定义规则配置规范
 
@@ -107,15 +109,15 @@
 
 - **自动执行**：每周一北京时间 01:00 自动运行（对应 cron `0 17 * * 0`）。
 - **手动触发**：在仓库 Actions 页面选择 `Sync and Inject Custom Rules`，点击 `Run workflow`。
-- **本地运行**：在仓库根目录执行 `python inject_rules.py`，脚本会直接拉取并改写当前目录下的 2 个配置文件。
+- **本地运行**：在仓库根目录执行 `python inject_rules.py`，脚本会拉取并改写当前目录下的 14 个配置文件（其中 2 个执行规则注入）。
 - **可选环境变量**：
   - `PUSHDEER_KEY`：配置后推送构建结果通知；
-  - `UPSTREAM_URL` / `UPSTREAM_URL_AD`：覆盖默认上游地址，便于本地调试或使用镜像。
+  - `UPSTREAM_URL` / `UPSTREAM_URL_AD`：覆盖 2 个注入文件的默认上游地址，便于本地调试或使用镜像。
 - **运行环境**：Python 3，仅依赖标准库。
 
 ### 通知内容
 
-构建完成后推送的通知包含：每个文件的拉取状态与耗时、规则条目数、注入成功 / 失败条数、锚点命中情况、上游剔除数量、去重前后条目数、MITM 追加情况、构建产物路径与大小。出现文件降级或跳过、注入校验失败时，通知标题会标记为 `⚠️ Shadowrocket 规则同步存在异常`；锚点未精确命中时仅正文提示，不影响标题状态。
+构建完成后推送的通知包含：注入文件的拉取状态与耗时、规则条目数、注入成功 / 失败条数、锚点命中情况、去重前后条目数、MITM 追加情况；其余 12 个配置文件的同步状态与体积；以及 14 个文件的完整性核对结果。出现文件降级或跳过、注入校验失败时，通知标题会标记为 `⚠️ Shadowrocket 规则同步存在异常`；锚点未精确命中时仅正文提示，不影响标题状态。
 
 ## 规则使用方法
 
@@ -182,13 +184,13 @@ INTP | Jack of all trades | I use Arch BTW
 
 ## 问题反馈
 
-任何问题欢迎在 [Issues](https://github.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/issues) 中反馈。
+任何问题欢迎在 [Issues](https://github.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/issues) 中反馈。
 
 你的反馈会让此规则变得更加完美。
 
 **如何贡献代码？**
 
-通常的情况下，对 [factory 目录](https://github.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/tree/build/factory) 下的 3 个 `manual_*.txt` 文件做对应修改即可。**Pull requests 请发送至 build 分支。**
+通常的情况下，对 [factory 目录](https://github.com/Johnshall/Shadowrocket-ADBlock-Rules-Forever/tree/build/factory) 下的 3 个 `manual_*.txt` 文件做对应修改即可。**Pull requests 请发送至 build 分支。**（`build` 分支仅存在于上游仓库，本仓库的 `release` 分支由自动同步流程维护）
 
 **如何拥有自己的定制化规则？**
 
@@ -214,9 +216,9 @@ INTP | Jack of all trades | I use Arch BTW
 - 直连：正常的网站
 - 包含广告过滤
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_top500_banlist_ad.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_top500_banlist_ad.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_top500_banlist_ad.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_top500_banlist_ad.png)
 
 ## 白名单过滤 + 广告
 
@@ -226,9 +228,9 @@ INTP | Jack of all trades | I use Arch BTW
 - 代理：默认代理其余的所有境外网站
 - 包含广告过滤
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_top500_whitelist_ad.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_top500_whitelist_ad.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_top500_whitelist_ad.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_top500_whitelist_ad.png)
 
 
 ## 黑名单过滤
@@ -239,9 +241,9 @@ INTP | Jack of all trades | I use Arch BTW
 - 直连：正常的网站
 - 不包含广告过滤
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_top500_banlist.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_top500_banlist.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_top500_banlist.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_top500_banlist.png)
 
 
 ## 白名单过滤
@@ -252,27 +254,27 @@ INTP | Jack of all trades | I use Arch BTW
 - 代理：默认代理其余的所有境外网站
 - 不包含广告过滤
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_top500_whitelist.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_top500_whitelist.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_top500_whitelist.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_top500_whitelist.png)
 
 
 ## 国内外划分 + 广告
 
 国内外划分，对中国网站直连，外国网站代理。包含广告过滤。国外网站总是走代理，对于某些港澳台网站，速度反而会比直连更快。
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_cnip_ad.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_cnip_ad.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_cnip_ad.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_cnip_ad.png)
 
 
 ## 国内外划分
 
 国内外划分，对中国网站直连，外国网站代理。不包含广告过滤。国外网站总是走代理，对于某些港澳台网站，速度反而会比直连更快。
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_cnip.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_cnip.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_cnip.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_cnip.png)
 
 
 ## 直连去广告
@@ -282,9 +284,9 @@ INTP | Jack of all trades | I use Arch BTW
 - 直连：所有请求
 - 包含广告过滤
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_direct_banad.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_direct_banad.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_direct_banad.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_direct_banad.png)
 
 
 ## 代理去广告
@@ -295,9 +297,9 @@ INTP | Jack of all trades | I use Arch BTW
 - 代理：其余所有请求
 - 包含广告过滤
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_proxy_banad.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_proxy_banad.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_proxy_banad.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_proxy_banad.png)
 
 
 ## 回国规则
@@ -308,9 +310,9 @@ INTP | Jack of all trades | I use Arch BTW
 - 代理：中国网站
 - 不包含广告过滤
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_backcn.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_backcn.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_backcn.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_backcn.png)
 
 
 ## 回国规则 + 广告
@@ -321,9 +323,9 @@ INTP | Jack of all trades | I use Arch BTW
 - 代理：中国网站
 - 包含广告过滤
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_backcn_ad.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_backcn_ad.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_backcn_ad.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_backcn_ad.png)
 
 
 ## 仅去广告规则
@@ -332,9 +334,9 @@ INTP | Jack of all trades | I use Arch BTW
 
 - 仅包含去广告规则，不包含代理/直连规则。无任何其他配置。
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/sr_ad_only.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/sr_ad_only.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/sr_ad_only.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/sr_ad_only.png)
 
 
 ----------------------------------------
@@ -349,9 +351,9 @@ INTP | Jack of all trades | I use Arch BTW
 - 规则覆盖范围广
 - 国内外常用app单独分流
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/lazy.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/lazy.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/lazy.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/lazy.png)
 
 
 ## 懒人配置-含策略组（同步自 [LOWERTOP/Shadowrocket](https://github.com/LOWERTOP/Shadowrocket)）
@@ -364,9 +366,9 @@ INTP | Jack of all trades | I use Arch BTW
 - 添加自动切换延迟最低节点类型
 - 通过「代理分组」灵活调整流媒体分流策略
 
-规则地址：<https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/lazy_group.conf>
+规则地址：<https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/lazy_group.conf>
 
-![二维码](https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/figure/lazy_group.png)
+![二维码](https://raw.githubusercontent.com/milletbig/Shadowrocket-ADBlock-Rules-Forever/refs/heads/release/figure/lazy_group.png)
 
 
 ## 鸣谢
@@ -383,7 +385,3 @@ INTP | Jack of all trades | I use Arch BTW
 - [Peter Lowe 广告和隐私跟踪域名](https://pgl.yoyo.org/)
 - [blackmatrix7/ios_rule_script](https://github.com/blackmatrix7/ios_rule_script)
 - [LOWERTOP/Shadowrocket](https://github.com/LOWERTOP/Shadowrocket)
-
-## Stargazers over time
-
-[![Stargazers over time](https://starchart.cc/Johnshall/Shadowrocket-ADBlock-Rules-Forever.svg)](https://starchart.cc/Johnshall/Shadowrocket-ADBlock-Rules-Forever)
